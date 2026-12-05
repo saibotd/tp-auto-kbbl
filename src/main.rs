@@ -1,225 +1,872 @@
-extern crate dbus;
-extern crate evdev_rs as evdev;
-extern crate getopts;
-extern crate nix;
-
-#[macro_use]
-extern crate log;
-
-use dbus::blocking::Connection;
-use evdev::*;
-use getopts::Options;
-use std::io;
-use std::fs::File;
-use std::process::exit;
-use std::sync::mpsc;
-use std::{env, thread, time};
-
+mod als;
+mod config;
 mod upower_kbd_backlight;
-use upower_kbd_backlight::OrgFreedesktopUPowerKbdBacklight;
 
-const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+use als::{AmbientLightSensor, IioLightSensor, map_illuminance_to_brightness};
+use config::{CliAction, Config, Mode, parse_args_from};
+use evdev::{Device, EventType};
+use log::{debug, error, warn};
+use std::env;
+use std::io;
+use std::process::ExitCode;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+use upower_kbd_backlight::{Backlight, KbdBacklightProxyBlocking};
+use zbus::blocking::Connection;
 
-// Because the event loop *waits* for keyboard events, we use a thread
-fn spawn_input_handle(device_file: String, tx: mpsc::Sender<bool>) {
-    // Sleep on the key up event from launch
-    thread::sleep(time::Duration::from_millis(100));
-    let _ = thread::spawn(move || {
-        // Open the device file (e.g. /dev/input/event1)
-        let device_file = File::open(&device_file).unwrap_or_else(|e| panic!("{}", e));
-        // Setup evdev
-        let mut device = Device::new().unwrap();
-        device.set_fd(device_file).unwrap();
-        println!(
-            "Input device ID: bus 0x{:x} vendor 0x{:x} product 0x{:x}",
-            device.bustype(),
-            device.vendor_id(),
-            device.product_id()
-        );
-        println!("Evdev version: {:x}", device.driver_version());
-        println!("Input device name: \"{}\"", device.name().unwrap_or(""));
-        println!("Phys location: {}", device.phys().unwrap_or(""));
-        // Events (key presses) will be stored here
-        let mut event: io::Result<(ReadStatus, InputEvent)>;
-        loop {
-            // Blocks until a new event is received (waits for key press)
-            event = device.next_event(ReadFlag::NORMAL | ReadFlag::BLOCKING);
-            if event.is_err() {
-                debug!("Device event error: {:?}", event.err());
-                continue;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const TICK_INTERVAL: Duration = Duration::from_millis(100);
+const RAMP_UP_DELAY: Duration = Duration::from_millis(250);
+const HW_SYNC_TICKS: u8 = 10;
+const ALS_POLL_TICKS: u8 = 10;
+
+struct BacklightController {
+    mode: Mode,
+    target_brightness: i32,
+    als_low: f64,
+    als_high: f64,
+    als_hysteresis: f64,
+    timeout: Duration,
+    dim: bool,
+    lazy: bool,
+    desired_brightness: i32,
+    current_brightness: Option<i32>,
+    als_target: Option<i32>,
+    is_active: bool,
+    last_event_ts: Instant,
+    ramp_started_at: Option<Instant>,
+    hw_ticks: u8,
+    als_ticks: u8,
+}
+
+impl BacklightController {
+    fn new(config: &Config, now: Instant) -> Self {
+        Self {
+            mode: config.mode,
+            target_brightness: config.brightness,
+            als_low: config.als_low,
+            als_high: config.als_high,
+            als_hysteresis: config.als_hysteresis,
+            timeout: Duration::from_secs(config.timeout),
+            dim: config.dim,
+            lazy: config.lazy,
+            desired_brightness: 0,
+            current_brightness: None,
+            als_target: None,
+            is_active: false,
+            last_event_ts: now,
+            ramp_started_at: None,
+            hw_ticks: 0,
+            // Poll ALS immediately on the first tick
+            als_ticks: ALS_POLL_TICKS,
+        }
+    }
+
+    fn poll_als<A: AmbientLightSensor>(&mut self, als: Option<&A>) {
+        if !self.mode.uses_als() {
+            return;
+        }
+        if self.als_ticks >= ALS_POLL_TICKS {
+            if let Some(sensor) = als {
+                match sensor.read_illuminance() {
+                    Ok(lux) => {
+                        let level = map_illuminance_to_brightness(
+                            lux,
+                            self.als_target,
+                            self.target_brightness,
+                            self.als_low,
+                            self.als_high,
+                            self.als_hysteresis,
+                        );
+                        debug!("ALS illuminance: {lux:.1} -> target level {level}");
+                        self.als_target = Some(level);
+                    }
+                    Err(e) => {
+                        warn!("Failed to read ambient light sensor: {e}");
+                    }
+                }
             }
-            tx.send(true).unwrap();
+            self.als_ticks = 0;
+        } else {
+            self.als_ticks += 1;
+        }
+    }
+
+    fn tick<B: Backlight, A: AmbientLightSensor>(
+        &mut self,
+        now: Instant,
+        input_event: bool,
+        backlight: &B,
+        als: Option<&A>,
+    ) {
+        self.poll_als(als);
+
+        debug!(
+            "mode: {:?}, e: {}, b: {}, current: {:?}, als_target: {:?}, elapsed: {:?}",
+            self.mode,
+            input_event,
+            self.desired_brightness,
+            self.current_brightness,
+            self.als_target,
+            now.saturating_duration_since(self.last_event_ts)
+        );
+
+        match self.mode {
+            Mode::Als => {
+                self.desired_brightness = self.als_target.unwrap_or(0);
+            }
+            Mode::Input | Mode::Both => {
+                let effective_target = if self.mode.uses_als() {
+                    self.als_target.unwrap_or(self.target_brightness)
+                } else {
+                    self.target_brightness
+                };
+
+                if input_event {
+                    self.is_active = true;
+                    self.last_event_ts = now;
+                } else if self.is_active
+                    && now.saturating_duration_since(self.last_event_ts) >= self.timeout
+                {
+                    self.is_active = false;
+                }
+
+                if !self.is_active || effective_target == 0 {
+                    self.desired_brightness = 0;
+                    self.ramp_started_at = None;
+                } else {
+                    let elapsed = now.saturating_duration_since(self.last_event_ts);
+                    if self.dim && effective_target > 1 && elapsed >= self.timeout / 2 {
+                        self.desired_brightness = 1;
+                        self.ramp_started_at = None;
+                    } else if let Some(ramp_start) = self.ramp_started_at {
+                        if effective_target == 1
+                            || now.saturating_duration_since(ramp_start) >= RAMP_UP_DELAY
+                        {
+                            self.desired_brightness = effective_target;
+                            self.ramp_started_at = None;
+                        }
+                    } else if self.current_brightness.unwrap_or(0) == 0 {
+                        self.desired_brightness = 1;
+                        if effective_target > 1 {
+                            self.ramp_started_at = Some(now);
+                        }
+                    } else {
+                        self.desired_brightness = effective_target;
+                    }
+                }
+            }
+        }
+
+        // Periodically verify actual hardware brightness (e.g. after standby) unless --lazy is set
+        if !self.lazy {
+            if self.hw_ticks >= HW_SYNC_TICKS {
+                match backlight.get_brightness() {
+                    Ok(actual_brightness) => {
+                        if Some(actual_brightness) != self.current_brightness {
+                            if let Some(expected) = self.current_brightness {
+                                println!(
+                                    "Actual brightness differs: {actual_brightness} != {expected}"
+                                );
+                            }
+                            self.current_brightness = Some(actual_brightness);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to read hardware brightness: {e}");
+                    }
+                }
+                self.hw_ticks = 0;
+            } else {
+                self.hw_ticks += 1;
+            }
+        }
+
+        if Some(self.desired_brightness) != self.current_brightness {
+            println!("Setting brightness to {}", self.desired_brightness);
+            match backlight.set_brightness(self.desired_brightness) {
+                Ok(()) => self.current_brightness = Some(self.desired_brightness),
+                Err(e) => error!(
+                    "Failed to set brightness to {}: {e}",
+                    self.desired_brightness
+                ),
+            }
+        }
+    }
+}
+
+fn is_wakeup_event(event_type: EventType) -> bool {
+    matches!(
+        event_type,
+        EventType::KEY | EventType::RELATIVE | EventType::ABSOLUTE
+    )
+}
+
+fn spawn_input_handle(device_path: String, mut device: Device, tx: mpsc::Sender<()>) {
+    thread::spawn(move || {
+        loop {
+            match device.fetch_events() {
+                Ok(events) => {
+                    let has_activity = events
+                        .into_iter()
+                        .any(|ev| is_wakeup_event(ev.event_type()));
+                    if has_activity && tx.send(()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::Interrupted
+                        || e.kind() == io::ErrorKind::WouldBlock
+                    {
+                        debug!("Transient device event error on '{device_path}': {e}");
+                        continue;
+                    }
+                    error!("Input device '{device_path}' error: {e}");
+                    break;
+                }
+            }
         }
     });
 }
 
-fn main() {
-    let config = parse_args();
-    debug!("Config: {:?}", config);
-    // Setup messaging channel and spawn input thread
-    let (tx, rx) = mpsc::channel();
-    spawn_input_handle(config.device_file, tx);
+fn clamp_target_brightness<B: Backlight>(requested: i32, backlight: &B) -> i32 {
+    match backlight.get_max_brightness() {
+        Ok(max_brightness) if max_brightness > 0 && requested > max_brightness => {
+            eprintln!(
+                "Warning: requested brightness {requested} exceeds hardware max {max_brightness}; clamping to {max_brightness}"
+            );
+            max_brightness
+        }
+        Ok(max_brightness) => {
+            debug!("Hardware max brightness: {max_brightness}");
+            requested
+        }
+        Err(e) => {
+            warn!("Could not query hardware max brightness: {e}");
+            requested
+        }
+    }
+}
 
-    // Setup dbus
-    let conn = Connection::new_system().unwrap();
-    let proxy = conn.with_proxy(
-        "org.freedesktop.UPower",
-        "/org/freedesktop/UPower/KbdBacklight",
-        time::Duration::from_millis(5000),
-    );
+fn run(mut config: Config) -> Result<(), String> {
+    debug!("Config: {config:?}");
 
-    // Was there an key event?
-    let mut key_event = false;
-    // Desired brightness
-    let mut brightness = 0;
-    // Current brightness (internal state)
-    let mut current_brightness = -1;
-    // timestamp of the last keyboard event
-    let mut last_event_ts = time::SystemTime::now();
-    // tick counter for non-lazy hw state reading
-    let mut ticks = 0;
+    let mut devices = Vec::new();
+    if config.mode.uses_input() {
+        // Wait briefly so the key-up event from launching in a terminal is ignored
+        thread::sleep(Duration::from_millis(100));
+
+        for device_path in &config.device_files {
+            let device = Device::open(device_path)
+                .map_err(|e| format!("Failed to open input device '{device_path}': {e}"))?;
+
+            let id = device.input_id();
+            println!("Monitoring input device: {device_path}");
+            println!(
+                "  Input device ID: bus 0x{:x} vendor 0x{:x} product 0x{:x} version 0x{:x}",
+                id.bus_type().0,
+                id.vendor(),
+                id.product(),
+                id.version()
+            );
+            println!("  Input device name: \"{}\"", device.name().unwrap_or(""));
+            println!("  Phys location: {}", device.physical_path().unwrap_or(""));
+
+            devices.push((device_path.clone(), device));
+        }
+    }
+
+    let als_sensor = if config.mode.uses_als() {
+        let sensor = IioLightSensor::open(&config.als_device)?;
+        let initial_lux = sensor.read_illuminance()?;
+        println!(
+            "Monitoring ambient light sensor: {} (initial reading: {:.1})",
+            sensor.path().display(),
+            initial_lux
+        );
+        Some(sensor)
+    } else {
+        None
+    };
+
+    let conn =
+        Connection::system().map_err(|e| format!("Failed to connect to system D-Bus: {e}"))?;
+    let proxy = KbdBacklightProxyBlocking::new(&conn)
+        .map_err(|e| format!("Failed to create UPower KbdBacklight proxy: {e}"))?;
+
+    config.brightness = clamp_target_brightness(config.brightness, &proxy);
+
+    let rx = if !devices.is_empty() {
+        let (tx, rx) = mpsc::channel();
+        for (device_path, device) in devices {
+            spawn_input_handle(device_path, device, tx.clone());
+        }
+        drop(tx);
+        Some(rx)
+    } else {
+        None
+    };
+
+    let mut controller = BacklightController::new(&config, Instant::now());
 
     loop {
-        // Wait 100ms in each loop to limit CPU usage
-        thread::sleep(time::Duration::from_millis(100));
-        // We only care for the LAST keyboard event, if there is any.
-        for msg in rx.try_iter() {
-            key_event = msg;
-        }
-        debug!(
-            "e: {:?}, b: {:?}, ts: {:?}",
-            key_event, brightness, last_event_ts
-        );
-        if key_event {
-            brightness = 1;
-            if current_brightness > 0 {
-                brightness = config.brightness;
-            } else {
-                thread::sleep(time::Duration::from_millis(250));
-            }
-            last_event_ts = time::SystemTime::now();
-            key_event = false;
-        } else {
-            // Elapsed seconds since the last keyboard event
-            let es = last_event_ts.elapsed().unwrap().as_secs();
-            if es >= config.timeout {
-                // Larger than timeout: Lights off
-                brightness = 0
-            } else if config.dim
-                && config.brightness > 1
-                && current_brightness > 1
-                && es >= config.timeout / 2
-            {
-                // Larger than half of timeout: Dim lights
-                brightness = 1
-            }
-        }
-        // Check the actual hardware state, if not lazy
-        if !config.lazy {
-            // Do this only every second
-            if ticks >= 10 {
-                // The actual brightness might differ, e.g. after standby
-                let actual_brightness = proxy.get_brightness().unwrap();
-                if actual_brightness != current_brightness {
-                    println!(
-                        "Actual brightness differs: {} != {}",
-                        actual_brightness, current_brightness
-                    );
-                    current_brightness = actual_brightness;
+        thread::sleep(TICK_INTERVAL);
+
+        let mut input_event = false;
+        let mut disconnected = false;
+        if let Some(ref rx) = rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(()) => input_event = true,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                // Reset ticks
-                ticks = 0;
-            } else {
-                // Increase ticks
-                ticks += 1;
             }
         }
-        // Set backlight brightness
-        if brightness != current_brightness {
-            println!("Setting brightness to {}", brightness);
-            proxy.set_brightness(brightness).unwrap();
-            current_brightness = brightness;
+
+        if disconnected && !input_event {
+            return Err("All input device readers stopped unexpectedly".to_string());
+        }
+
+        controller.tick(Instant::now(), input_event, &proxy, als_sensor.as_ref());
+
+        if disconnected {
+            return Err("All input device readers stopped unexpectedly".to_string());
         }
     }
 }
 
-#[derive(Debug)]
-struct Config {
-    device_file: String,
-    brightness: i32,
-    timeout: u64,
-    dim: bool,
-    lazy: bool,
+fn main() -> ExitCode {
+    env_logger::init();
+
+    let mut args = env::args();
+    let program = args.next().unwrap_or_else(|| "tp-auto-kbbl".to_string());
+
+    match parse_args_from(&program, args) {
+        Ok(CliAction::Help(usage)) => {
+            print!("{usage}");
+            ExitCode::SUCCESS
+        }
+        Ok(CliAction::Version) => {
+            println!("{VERSION}");
+            ExitCode::SUCCESS
+        }
+        Ok(CliAction::Run(config)) => match run(config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("Error: {err}");
+            eprintln!("Try '{program} --help' for more information.");
+            ExitCode::from(2)
+        }
+    }
 }
 
-impl Config {
-    fn new(device_file: String, brightness: i32, timeout: u64, dim: bool, lazy: bool) -> Self {
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::{
+        DEFAULT_ALS_DEVICE, DEFAULT_ALS_HIGH, DEFAULT_ALS_HYSTERESIS, DEFAULT_ALS_LOW,
+        DEFAULT_DEVICE,
+    };
+    use std::cell::{Cell, RefCell};
+
+    struct MockBacklight {
+        max_brightness: Result<i32, String>,
+        hw_brightness: Cell<i32>,
+        fail_next_set: Cell<bool>,
+        get_calls: Cell<usize>,
+        set_history: RefCell<Vec<i32>>,
+    }
+
+    impl MockBacklight {
+        fn new(max_brightness: i32, initial_brightness: i32) -> Self {
+            Self {
+                max_brightness: Ok(max_brightness),
+                hw_brightness: Cell::new(initial_brightness),
+                fail_next_set: Cell::new(false),
+                get_calls: Cell::new(0),
+                set_history: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn history(&self) -> Vec<i32> {
+            self.set_history.borrow().clone()
+        }
+    }
+
+    impl Backlight for MockBacklight {
+        fn get_max_brightness(&self) -> Result<i32, String> {
+            self.max_brightness.clone()
+        }
+
+        fn get_brightness(&self) -> Result<i32, String> {
+            self.get_calls.set(self.get_calls.get() + 1);
+            Ok(self.hw_brightness.get())
+        }
+
+        fn set_brightness(&self, value: i32) -> Result<(), String> {
+            if self.fail_next_set.replace(false) {
+                return Err("simulated D-Bus error".to_string());
+            }
+            self.hw_brightness.set(value);
+            self.set_history.borrow_mut().push(value);
+            Ok(())
+        }
+    }
+
+    struct MockAls {
+        lux: Cell<f64>,
+        fail_reads: Cell<bool>,
+        read_calls: Cell<usize>,
+    }
+
+    impl MockAls {
+        fn new(lux: f64) -> Self {
+            Self {
+                lux: Cell::new(lux),
+                fail_reads: Cell::new(false),
+                read_calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl AmbientLightSensor for MockAls {
+        fn read_illuminance(&self) -> Result<f64, String> {
+            self.read_calls.set(self.read_calls.get() + 1);
+            if self.fail_reads.get() {
+                return Err("simulated ALS read error".to_string());
+            }
+            Ok(self.lux.get())
+        }
+    }
+
+    fn test_config(mode: Mode, brightness: i32, timeout: u64, dim: bool, lazy: bool) -> Config {
         Config {
-            device_file: device_file,
-            brightness: brightness,
-            timeout: timeout,
-            dim: dim,
-            lazy: lazy,
+            mode,
+            device_files: vec![DEFAULT_DEVICE.to_string()],
+            als_device: DEFAULT_ALS_DEVICE.to_string(),
+            als_low: DEFAULT_ALS_LOW,
+            als_high: DEFAULT_ALS_HIGH,
+            als_hysteresis: DEFAULT_ALS_HYSTERESIS,
+            brightness,
+            timeout,
+            dim,
+            lazy,
         }
     }
-}
 
-// This function unpacks cli arguments and puts them into Config
-fn parse_args() -> Config {
-    fn print_usage(program: &str, opts: Options) {
-        let brief = format!("Usage: {} [options]", program);
-        println!("{}", opts.usage(&brief));
+    #[test]
+    fn wakeup_events_include_keyboard_pointer_and_touchpad_only() {
+        assert!(is_wakeup_event(EventType::KEY));
+        assert!(is_wakeup_event(EventType::RELATIVE));
+        assert!(is_wakeup_event(EventType::ABSOLUTE));
+
+        assert!(!is_wakeup_event(EventType::SYNCHRONIZATION));
+        assert!(!is_wakeup_event(EventType::LED));
+        assert!(!is_wakeup_event(EventType::MISC));
+        assert!(!is_wakeup_event(EventType::SWITCH));
     }
 
-    let args: Vec<_> = env::args().collect();
+    #[test]
+    fn clamp_target_brightness_respects_hardware_max() {
+        let bl = MockBacklight::new(2, 0);
+        assert_eq!(clamp_target_brightness(3, &bl), 2);
+        assert_eq!(clamp_target_brightness(2, &bl), 2);
+        assert_eq!(clamp_target_brightness(1, &bl), 1);
 
-    let mut opts = Options::new();
-    opts.optflag("h", "help", "prints this help message");
-    opts.optflag("v", "version", "prints the version");
-    opts.optflag("n", "no-dim", "don't dim before bg turns off");
-    opts.optflag("l", "lazy", "don't check actual hw brightness state");
-    opts.optopt("d", "device", "specify the device file", "DEVICE");
-    opts.optopt(
-        "b",
-        "brightness",
-        "target keyboard brightness (1-2)",
-        "BRIGHTNESS",
-    );
-    opts.optopt(
-        "t",
-        "timeout",
-        "time before the bg light turns off",
-        "TIMEOUT",
-    );
-
-    let matches = opts.parse(&args[1..]).unwrap_or_else(|e| panic!("{}", e));
-    if matches.opt_present("h") {
-        print_usage(&args[0], opts);
-        exit(0);
+        let err_bl = MockBacklight {
+            max_brightness: Err("unavailable".to_string()),
+            ..MockBacklight::new(2, 0)
+        };
+        assert_eq!(clamp_target_brightness(2, &err_bl), 2);
     }
 
-    if matches.opt_present("v") {
-        println!("{}", VERSION);
-        exit(0);
+    #[test]
+    fn initial_tick_turns_backlight_off_once() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 15, true, true);
+        let bl = MockBacklight::new(2, 2);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        ctrl.tick(
+            start + Duration::from_millis(200),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+
+        assert_eq!(bl.history(), vec![0]);
     }
 
-    let dim = !matches.opt_present("n");
+    #[test]
+    fn single_key_event_ramps_from_off_to_target() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 15, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
 
-    let lazy = matches.opt_present("l");
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0]);
 
-    let device_file = matches
-        .opt_str("d")
-        .unwrap_or("/dev/input/event3".to_string());
+        let t_press = start + Duration::from_millis(200);
+        ctrl.tick(t_press, true, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1]);
 
-    let brightness: i32 = matches
-        .opt_str("b")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(2);
+        ctrl.tick(
+            t_press + Duration::from_millis(200),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1]);
 
-    let timeout: u64 = matches
-        .opt_str("t")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(15);
+        ctrl.tick(t_press + RAMP_UP_DELAY, false, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+    }
 
-    Config::new(device_file, brightness, timeout, dim, lazy)
+    #[test]
+    fn brightness_one_does_not_need_ramp() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 1, 10, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        let t_press = start + Duration::from_millis(200);
+        ctrl.tick(t_press, true, &bl, None::<&MockAls>);
+        ctrl.tick(
+            t_press + Duration::from_secs(5),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        ctrl.tick(
+            t_press + Duration::from_secs(10),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+
+        assert_eq!(bl.history(), vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn dims_at_half_timeout_and_turns_off_at_timeout() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 10, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        let t_press = start + Duration::from_millis(200);
+        ctrl.tick(t_press, true, &bl, None::<&MockAls>);
+        ctrl.tick(t_press + RAMP_UP_DELAY, false, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(4),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(5),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 1]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(9),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 1]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(10),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 1, 0]);
+    }
+
+    #[test]
+    fn no_dim_turns_directly_off_at_timeout() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 10, false, true);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        let t_press = start + Duration::from_millis(200);
+        ctrl.tick(t_press, true, &bl, None::<&MockAls>);
+        ctrl.tick(t_press + RAMP_UP_DELAY, false, &bl, None::<&MockAls>);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(5),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        ctrl.tick(
+            t_press + Duration::from_secs(9),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(10),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn key_event_while_dimmed_immediately_restores_target_brightness() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 10, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        let t1 = start + Duration::from_millis(200);
+        ctrl.tick(t1, true, &bl, None::<&MockAls>);
+        ctrl.tick(t1 + RAMP_UP_DELAY, false, &bl, None::<&MockAls>);
+        ctrl.tick(t1 + Duration::from_secs(5), false, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1, 2, 1]);
+
+        let t2 = t1 + Duration::from_secs(6);
+        ctrl.tick(t2, true, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1, 2, 1, 2]);
+
+        ctrl.tick(t2 + Duration::from_secs(4), false, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn als_only_mode_tracks_ambient_light_without_input() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Als, 2, 15, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let als = MockAls::new(10.0); // dark -> level 2
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        // First tick polls ALS immediately and sets level 2
+        ctrl.tick(start + Duration::from_millis(100), false, &bl, Some(&als));
+        assert_eq!(bl.history(), vec![2]);
+
+        // Ambient light becomes medium (50 lux -> level 1) on next poll cycle
+        als.lux.set(50.0);
+        for i in 2..=12 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                Some(&als),
+            );
+        }
+        assert_eq!(bl.history(), vec![2, 1]);
+
+        // Ambient light becomes bright (100 lux -> level 0)
+        als.lux.set(100.0);
+        for i in 13..=23 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                Some(&als),
+            );
+        }
+        assert_eq!(bl.history(), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn both_mode_keeps_backlight_off_in_bright_light_and_caps_in_dim_light() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Both, 2, 10, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let als = MockAls::new(100.0); // bright -> level 0
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        // Initial tick in bright room -> stays off even when typing
+        ctrl.tick(start + Duration::from_millis(100), false, &bl, Some(&als));
+        ctrl.tick(start + Duration::from_millis(200), true, &bl, Some(&als));
+        assert_eq!(bl.history(), vec![0]);
+
+        // Room gets dim (50 lux -> max level 1) while still within timeout
+        als.lux.set(50.0);
+        for i in 3..=13 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                Some(&als),
+            );
+        }
+        assert_eq!(bl.history(), vec![0, 1]);
+
+        // Room gets dark (5 lux -> max level 2) on next poll while still active
+        als.lux.set(5.0);
+        for i in 14..=24 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                Some(&als),
+            );
+        }
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+
+        // After timeout elapses -> turns off even in the dark
+        ctrl.tick(start + Duration::from_secs(12), false, &bl, Some(&als));
+        assert_eq!(bl.history(), vec![0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn als_mode_keeps_last_level_on_transient_sensor_error() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Als, 2, 15, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let als = MockAls::new(5.0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(start + Duration::from_millis(100), false, &bl, Some(&als));
+        assert_eq!(bl.history(), vec![2]);
+
+        als.fail_reads.set(true);
+        for i in 2..=15 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                Some(&als),
+            );
+        }
+        // Did not crash or reset brightness to 0
+        assert_eq!(bl.history(), vec![2]);
+    }
+
+    #[test]
+    fn non_lazy_detects_hardware_drift_and_resyncs() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 15, true, false);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0]);
+
+        bl.hw_brightness.set(2);
+
+        for i in 2..=12 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                None::<&MockAls>,
+            );
+        }
+
+        assert!(bl.get_calls.get() >= 1);
+        assert_eq!(bl.history(), vec![0, 0]);
+    }
+
+    #[test]
+    fn lazy_never_polls_hardware_brightness() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 15, true, true);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        for i in 1..=25 {
+            ctrl.tick(
+                start + Duration::from_millis(100 * i),
+                false,
+                &bl,
+                None::<&MockAls>,
+            );
+        }
+
+        assert_eq!(bl.get_calls.get(), 0);
+    }
+
+    #[test]
+    fn retries_after_transient_dbus_set_error() {
+        let start = Instant::now();
+        let cfg = test_config(Mode::Input, 2, 15, true, true);
+        let bl = MockBacklight::new(2, 2);
+        bl.fail_next_set.set(true);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), Vec::<i32>::new());
+
+        ctrl.tick(
+            start + Duration::from_millis(200),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0]);
+    }
 }
