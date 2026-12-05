@@ -1,32 +1,154 @@
 # ⌨️💡 tp-auto-kbbl
 
-## ThinkPad Auto Keyboard Backlight
+**ThinkPad Auto Keyboard Backlight** — a lightweight Linux daemon written in pure Rust that automatically turns your laptop's keyboard backlight on when you interact with it, dims it before turning off, and optionally scales brightness using an ambient light sensor.
 
-`tp-auto-kbbl` enables keyboard backlighting whenever you interact with your laptop (typing on the keyboard, or optionally moving/tapping the touchpad, TrackPoint, or mouse). After activity ends (+ timeout), the backlight turns off automatically. It runs in the background on your Linux laptop and monitors one or more input event devices (default `/dev/input/event3`).
+Should work on any ThinkPad with a UPower-controlled keyboard backlight (tested on T470s, X1 Carbon Gen 9, and AMD ThinkPads) and other Linux laptops exposing `org.freedesktop.UPower.KbdBacklight`.
 
-It should work on any ThinkPad (tested on a T470s and X1 Carbon Gen 9) and probably other laptops as well.
-Let me know if it runs on your device.
+## Features
 
-To keep CPU/RAM usage low and portability high, I've used [Rust](https://www.rust-lang.org/) for development.
-This is my first project with it, so if spot anything weird – or plain wrong – let me know! I'm thankful for any advice.
+- **Automatic keyboard detection** (`device = auto`) — finds your built-in keyboard automatically instead of guessing `/dev/input/eventX`.
+- **Multi-device wakeup** — optionally wake the backlight on touchpad, TrackPoint, mouse, or external keyboard activity too.
+- **Smooth lighting transitions** — ramps up smoothly on wakeup, dims at half timeout, and turns off after inactivity.
+- **Ambient Light Sensor (ALS) support** — read Linux IIO light sensors (`/sys/bus/iio/devices/iio:device*`) with configurable thresholds and hysteresis, either standalone (`mode = als`) or combined with input activity (`mode = both`).
+- **Config file & packaging friendly** — reads `/etc/tp-auto-kbbl.conf` by default; CLI flags override config values.
+- **Built-in hardware diagnostics** — `--test` inspects UPower backlight, IIO sensors, and all input devices; `--test-events` shows live input activity.
+- **Pure Rust, zero C dependencies** — talks directly to Linux `evdev` and D-Bus (`zbus`), with static `musl` and `gnu` releases for `x86_64` and `aarch64`.
 
-## Warning
+> **Security note:** In `input` and `both` modes, `tp-auto-kbbl` reads raw input devices (`/dev/input/event*`), which requires `root` (or membership in the `input` group). It never inspects which specific keys you press — only whether input activity occurred — and you are encouraged to review the small codebase before running it as root.
 
-`tp-auto-kbbl` works similar to a keylogger (requires root to capture keyboard events system-wide). Always be sure to check the source code.
+---
 
-## Usage
+## Installation
 
+### Pre-built release
+
+Download the archive for your architecture from the [Releases](https://github.com/saibotd/tp-auto-kbbl/releases) page (`x86_64` or `aarch64`, `gnu` or static `musl`), extract it, and copy the files:
+
+```bash
+tar -xzf tp-auto-kbbl-*.tar.gz
+sudo cp tp-auto-kbbl /usr/bin/
+sudo cp tp-auto-kbbl.conf /etc/tp-auto-kbbl.conf
+sudo cp tp-auto-kbbl.service /etc/systemd/system/
 ```
+
+### Build from source
+
+Requires a Rust toolchain (`rustc` / `cargo`, no C `-dev` libraries needed):
+
+```bash
+git clone https://github.com/saibotd/tp-auto-kbbl.git
+cd tp-auto-kbbl
+cargo build --release
+```
+
+Or build and install/update the binary, default config, and systemd service in one step:
+
+```bash
+./update_install.sh
+```
+
+---
+
+## Quick Start
+
+### 1. Check your hardware
+
+Run `--test` (no `sudo` required) to check backlight support, ambient light sensors, and all detected input devices:
+
+```bash
+tp-auto-kbbl --test
+```
+
+It reports UPower backlight capabilities, detected IIO light sensors, every interactive input device (`keyboard`, `touchpad`, `trackpoint`, `mouse`, `virtual`) with its `/dev/input/eventX` and stable `/dev/input/by-path/` symlink, and prints a suggested `/etc/tp-auto-kbbl.conf`.
+
+### 2. Try it interactively
+
+```bash
+sudo tp-auto-kbbl
+```
+
+Your backlight will turn off on startup, turn on when you type, dim halfway through the timeout, and turn off after inactivity. Set `RUST_LOG=debug` for verbose logging.
+
+### 3. Enable the systemd service
+
+```bash
+# Edit settings if desired (optional — defaults work out of the box)
+sudo nano /etc/tp-auto-kbbl.conf
+
+# Reload systemd and start the service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tp-auto-kbbl
+sudo systemctl status tp-auto-kbbl
+```
+
+---
+
+## Configuration
+
+By default, `tp-auto-kbbl` loads `/etc/tp-auto-kbbl.conf` if present (or another file via `-c` / `--config`). Command-line flags always override config file values.
+
+| Option | CLI Flag | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | `-m, --mode` | `input` | Trigger mode: `input`, `als`, or `both` |
+| `device` / `devices` | `-d, --device` | `auto` | Input device path(s) or `auto` (comma-separated or repeatable) |
+| `als_device` | `-a, --als-device` | `auto` | IIO ambient light sensor directory, sysfs file, or `auto` |
+| `als_low` | `--als-low` | `20` | Illuminance below which full target `brightness` is used |
+| `als_high` | `--als-high` | `80` | Illuminance at or above which the backlight turns off (`0`) |
+| `als_hysteresis` | `--als-hysteresis` | `5` | Hysteresis margin around ALS thresholds to prevent flickering |
+| `brightness` | `-b, --brightness` | `2` | Target backlight brightness (`>= 1`, clamped to hardware max) |
+| `timeout` | `-t, --timeout` | `15` | Seconds of inactivity before turning off (`input` and `both` modes) |
+| `dim` | `-n, --no-dim` | `true` | Dim backlight to `1` at half timeout before turning off |
+| `lazy` | `-l, --lazy` | `false` | Skip periodic hardware brightness drift checks (e.g. after standby) |
+
+### Examples
+
+**Built-in keyboard + touchpad wakeup (`/etc/tp-auto-kbbl.conf`):**
+
+```ini
+mode = input
+devices = /dev/input/by-path/platform-i8042-serio-0-event-kbd, /dev/input/by-path/platform-AMDI0010:01-event-mouse
+brightness = 2
+timeout = 15
+```
+
+**Ambient light sensor only** (does not open any `/dev/input/event*` devices; e.g. ThinkPad X1 Yoga Gen 3 / S1 Yoga):
+
+```ini
+mode = als
+als_device = /sys/bus/iio/devices/iio:device2/
+als_low = 20
+als_high = 80
+als_hysteresis = 5
+```
+
+**Combined input activity + ambient light sensor** (stays off in bright rooms, scales brightness in dim/dark rooms, and still turns off after `timeout`):
+
+```ini
+mode = both
+device = auto
+als_device = auto
+als_low = 20
+als_high = 80
+timeout = 15
+```
+
+---
+
+## CLI Reference
+
+```text
 Usage: tp-auto-kbbl [options]
 
 Options:
     -h, --help          prints this help message
     -v, --version       prints the version
+        --test          check hardware capabilities and list detected input/ALS devices
+        --test-events   listen to all detected input devices and print live activity
     -c, --config FILE   path to config file (default: /etc/tp-auto-kbbl.conf)
     -m, --mode MODE     trigger mode: input, als, or both (default: input)
     -n, --no-dim        don't dim before bg turns off
     -l, --lazy          don't check actual hw brightness state
-    -d, --device DEVICE input device file(s) to monitor (repeatable or comma-separated)
+    -d, --device DEVICE input device file(s) or 'auto' (repeatable or comma-separated)
     -a, --als-device PATH
                         ambient light sensor IIO dir/file or 'auto'
         --als-low LUX   illuminance below which max target brightness is used (default: 20)
@@ -39,136 +161,25 @@ Options:
                         time before the bg light turns off
 ```
 
-For verbose debug logging, set `RUST_LOG=debug` in the environment.
+---
 
-### Trigger modes & Ambient Light Sensor (ALS)
+## Troubleshooting & Device Discovery
 
-You can choose how `tp-auto-kbbl` decides when and how brightly to turn on the backlight via `-m` / `--mode` (or `mode = ...` in `/etc/tp-auto-kbbl.conf`):
+- **Wrong input device / keyboard remappers (`keymapper`, `keyd`, `kanata`, `interception-tools`):**
+  Keyboard remappers often grab the physical keyboard and expose a virtual keyboard on a different `/dev/input/eventX`. Run live event probing to see exactly which device fires when you type or touch the touchpad:
+  ```bash
+  sudo tp-auto-kbbl --test-events
+  ```
+  You can also inspect kernel devices directly with `cat /proc/bus/input/devices` (match `N: Name=` with `eventX` in `H: Handlers=`) or use stable symlinks from `ls -l /dev/input/by-path/`.
 
-- **`input`** *(default)*: Only monitors input devices (keyboard, touchpad, TrackPoint, mouse).
-- **`als`**: Only reads the Linux IIO ambient light sensor (no `/dev/input/event*` devices are opened).
-- **`both`**: Wakes the backlight on input activity and turns it off after `timeout`, while using the ambient light sensor to pick the target brightness (staying off in bright rooms, dimmed in medium light, and full brightness in the dark).
+- **Finding an ambient light sensor:**
+  Run `tp-auto-kbbl --test` or `ls /sys/bus/iio/devices/*/in_illuminance*`. You can pass either the device directory (e.g. `/sys/bus/iio/devices/iio:device2/`) or a specific attribute file; `*_scale` and `*_offset` files are applied automatically.
 
-With `als_device = auto` (the default), `tp-auto-kbbl` scans `/sys/bus/iio/devices/iio:device*` for an illuminance attribute (`in_illuminance_input`, `in_illuminance_raw`, etc., applying `*_scale` and `*_offset` automatically). You can also pass an explicit IIO device directory or sysfs file:
+- **Debug logging:**
+  Run with `RUST_LOG=debug sudo -E tp-auto-kbbl` to inspect event timestamps, ALS readings, and D-Bus calls.
 
-```bash
-# Ambient light sensor only (e.g. ThinkPad X1 Yoga Gen 3 / S1 Yoga)
-tp-auto-kbbl --mode als --als-device /sys/bus/iio/devices/iio:device2/
+---
 
-# Combine keyboard activity with auto-detected ambient light sensor
-sudo tp-auto-kbbl --mode both --als-device auto --als-low 20 --als-high 80
-```
+## License
 
-You can find your IIO ambient light sensor with `ls /sys/bus/iio/devices/*/in_illuminance*`.
-
-### Finding the right input device
-
-The default configuration (`/dev/input/event3`) works out of the box on many ThinkPads. However, depending on your laptop model — or if you use keyboard remapping software like `keymapper`, `keyd`, `kanata`, or `interception-tools` (which grabs the physical keyboard and creates a virtual keyboard device) — your keyboard may be on a different event number.
-
-To find the right `eventX` device (for your keyboard, virtual keyboard, touchpad, or TrackPoint), run:
-
-```bash
-cat /proc/bus/input/devices
-```
-
-Look for the matching `N: Name=` block and check its `H: Handlers=` line for `eventX`, for example:
-
-```text
-N: Name="AT Translated Set 2 keyboard"
-H: Handlers=sysrq kbd leds event3
-```
-
-Then configure `/dev/input/eventX` in `/etc/tp-auto-kbbl.conf` (or pass it with `-d`). If event numbers change across reboots, you can also check `ls -l /dev/input/by-path/` for a stable symlink.
-
-### Monitoring multiple devices (e.g. keyboard + touchpad)
-
-You can monitor multiple input devices (keyboard, touchpad, TrackPoint, mouse) at the same time by repeating `-d`/`--device` or passing a comma-separated list:
-
-```bash
-sudo tp-auto-kbbl -d /dev/input/event3 -d /dev/input/event5
-# or
-sudo tp-auto-kbbl -d /dev/input/event3,/dev/input/event5
-```
-
-### Configuration file
-
-By default, `tp-auto-kbbl` reads `/etc/tp-auto-kbbl.conf` if it exists (or a custom path passed via `-c` / `--config`). Any command-line flags override values from the config file.
-
-```ini
-# /etc/tp-auto-kbbl.conf
-mode = input
-# Use `device` or `devices` with a comma-separated list or repeated lines
-devices = /dev/input/event3, /dev/input/event5
-als_device = auto
-als_low = 20
-als_high = 80
-als_hysteresis = 5
-brightness = 2
-timeout = 15
-dim = true
-lazy = false
-```
-
-## Installation
-
-Download the latest [release](https://github.com/saibotd/tp-auto-kbbl/releases), or clone and build it yourself with `cargo build --release` (pure Rust, no C `-dev` libraries required).
-
-### Copy the binary
-
-    sudo cp tp-auto-kbbl /usr/bin/
-
-### Try it out
-
-```
-tp-auto-kbbl
-
-# You'll probably get an error like this
-Error: Failed to open input device '/dev/input/event3': Permission denied (os error 13)
-
-# Once more as root
-sudo tp-auto-kbbl
-
-Monitoring input device: /dev/input/event3
-  Input device ID: bus 0x11 vendor 0x1 product 0x1 version 0xab83
-  Input device name: "AT Translated Set 2 keyboard"
-  Phys location: isa0060/serio0/input0
-Setting brightness to 0
-```
-
-Your backlight should turn off immediately. Try if it turns on when you press any button.
-If not, check which event device to use via `cat /proc/bus/input/devices` and set it in `/etc/tp-auto-kbbl.conf` or via `-d`.
-
-### Systemd service
-
-```
-# Copy the config file and unit file
-sudo cp tp-auto-kbbl.conf /etc/tp-auto-kbbl.conf
-sudo cp tp-auto-kbbl.service /etc/systemd/system/
-
-# (optional) Adjust settings in /etc/tp-auto-kbbl.conf
-sudo nano /etc/tp-auto-kbbl.conf
-
-# Reload daemons
-sudo systemctl daemon-reload
-
-# Start the service
-sudo systemctl start tp-auto-kbbl
-
-# Check if the service runs fine
-sudo systemctl status tp-auto-kbbl
-
-Mär 04 14:02:06 Huffer systemd[1]: Started Auto toggle keyboard back-lighting.
-Mär 04 14:02:06 Huffer tp-auto-kbbl[343]: Input device ID: bus 0x11 vendor 0x1 p
-Mär 04 14:02:06 Huffer tp-auto-kbbl[343]: Evdev version: 10001
-Mär 04 14:02:06 Huffer tp-auto-kbbl[343]: Input device name: "AT Translated Set
-Mär 04 14:02:06 Huffer tp-auto-kbbl[343]: Phys location: isa0060/serio0/input0
-Mär 04 14:02:07 Huffer tp-auto-kbbl[343]: Setting brightness to 0
-Mär 04 14:02:09 Huffer tp-auto-kbbl[343]: Setting brightness to 2
-Mär 04 14:02:25 Huffer tp-auto-kbbl[343]: Setting brightness to 0
-
-# Finally enable the service
-sudo systemctl enable tp-auto-kbbl
-
-```
-
-Copyright © 2020 Tobias Duehr
+MIT — Copyright © Tobias Dühr
