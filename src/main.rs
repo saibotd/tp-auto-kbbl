@@ -1,13 +1,20 @@
 mod als;
 mod config;
+mod devices;
 mod upower_kbd_backlight;
 
 use als::{AmbientLightSensor, IioLightSensor, map_illuminance_to_brightness};
 use config::{CliAction, Config, Mode, parse_args_from};
+use devices::{
+    BusKind, DeviceKind, discover_input_devices, resolve_device_specs, select_default_keyboard,
+};
 use evdev::{Device, EventType};
 use log::{debug, error, warn};
+use std::collections::HashMap;
 use std::env;
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
@@ -257,7 +264,8 @@ fn run(mut config: Config) -> Result<(), String> {
         // Wait briefly so the key-up event from launching in a terminal is ignored
         thread::sleep(Duration::from_millis(100));
 
-        for device_path in &config.device_files {
+        let resolved_paths = resolve_device_specs(&config.device_files)?;
+        for device_path in &resolved_paths {
             let device = Device::open(device_path)
                 .map_err(|e| format!("Failed to open input device '{device_path}': {e}"))?;
 
@@ -340,6 +348,276 @@ fn run(mut config: Config) -> Result<(), String> {
     }
 }
 
+fn find_sysfs_kbd_backlights() -> Vec<(String, Option<String>)> {
+    let mut results = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/leds") else {
+        return results;
+    };
+    let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains("kbd_backlight") {
+            let max_b = fs::read_to_string(path.join("max_brightness"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            results.push((path.display().to_string(), max_b));
+        }
+    }
+    results
+}
+
+fn check_device_access(path: &str) -> &'static str {
+    match fs::File::open(path) {
+        Ok(_) => "readable",
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            "permission denied (needs root or 'input' group)"
+        }
+        Err(_) => "unreadable",
+    }
+}
+
+fn run_hardware_test() -> Result<(), String> {
+    println!("tp-auto-kbbl {VERSION} — hardware capability & device test\n");
+
+    // 1. Keyboard backlight (UPower D-Bus + sysfs)
+    println!("== Keyboard Backlight ==");
+    let mut detected_max_brightness: Option<i32> = None;
+    match Connection::system()
+        .map_err(|e| format!("D-Bus connection failed: {e}"))
+        .and_then(|conn| {
+            KbdBacklightProxyBlocking::new(&conn)
+                .map_err(|e| format!("UPower proxy failed: {e}"))
+                .and_then(|proxy| {
+                    let max_b = Backlight::get_max_brightness(&proxy)?;
+                    let cur_b = Backlight::get_brightness(&proxy)?;
+                    Ok((cur_b, max_b))
+                })
+        }) {
+        Ok((cur_b, max_b)) => {
+            detected_max_brightness = Some(max_b);
+            println!("  UPower KbdBacklight: OK (current: {cur_b}, max: {max_b})");
+        }
+        Err(e) => {
+            println!("  UPower KbdBacklight: unavailable ({e})");
+        }
+    }
+
+    let sysfs_leds = find_sysfs_kbd_backlights();
+    if sysfs_leds.is_empty() {
+        println!("  Sysfs LED:           none found under /sys/class/leds/*kbd_backlight*");
+    } else {
+        for (path, max_b) in sysfs_leds {
+            match max_b {
+                Some(max) => println!("  Sysfs LED:           {path} (max_brightness: {max})"),
+                None => println!("  Sysfs LED:           {path}"),
+            }
+        }
+    }
+
+    // 2. Ambient light sensors (IIO)
+    println!("\n== Ambient Light Sensors (IIO) ==");
+    let sensors = IioLightSensor::discover_all();
+    if sensors.is_empty() {
+        println!("  None found under /sys/bus/iio/devices");
+    } else {
+        for sensor in &sensors {
+            match sensor.read_illuminance() {
+                Ok(lux) => println!("  {} (reading: {:.1})", sensor.path().display(), lux),
+                Err(e) => println!("  {} (read error: {e})", sensor.path().display()),
+            }
+        }
+    }
+
+    // 3. Input devices
+    println!("\n== Interactive Input Devices ==");
+    let all_devices = discover_input_devices()?;
+    let interactive: Vec<_> = all_devices
+        .iter()
+        .filter(|d| d.kind.is_interactive())
+        .collect();
+    let auto_kbd = select_default_keyboard(&all_devices);
+
+    if interactive.is_empty() {
+        println!("  No interactive input devices found in /proc/bus/input/devices");
+    } else {
+        for dev in &interactive {
+            let marker = if auto_kbd.is_some_and(|k| k.event_path == dev.event_path) {
+                " [auto default]"
+            } else {
+                ""
+            };
+            let access = check_device_access(&dev.event_path);
+            println!(
+                "  [{}, {}] \"{}\"{marker}",
+                dev.kind.label(),
+                dev.bus.label(),
+                dev.name
+            );
+            println!("    event:   {} ({access})", dev.event_path);
+            if let Some(ref by_path) = dev.by_path {
+                println!("    by-path: {by_path}");
+            }
+            if !dev.phys.is_empty() {
+                println!("    phys:    {}", dev.phys);
+            }
+        }
+    }
+
+    // 4. Suggested configuration
+    println!("\n== Suggested /etc/tp-auto-kbbl.conf ==");
+    let suggested_mode = if sensors.is_empty() { "input" } else { "both" };
+    println!("  mode = {suggested_mode}");
+    if let Some(kbd) = auto_kbd {
+        println!("  # Built-in/detected keyboard ({}):", kbd.name);
+        println!("  device = {}", kbd.preferred_path());
+    } else {
+        println!("  device = auto");
+    }
+    let builtin_pointers: Vec<_> = interactive
+        .iter()
+        .filter(|d| {
+            d.bus == BusKind::BuiltIn
+                && matches!(d.kind, DeviceKind::Touchpad | DeviceKind::TrackPoint)
+        })
+        .collect();
+    if !builtin_pointers.is_empty() {
+        println!("  # Optional: also wake on built-in touchpad / TrackPoint:");
+        for ptr in builtin_pointers {
+            println!("  # device = {}  # {}", ptr.preferred_path(), ptr.name);
+        }
+    }
+    if let Some(first_sensor) = sensors.first() {
+        let dir = first_sensor
+            .path()
+            .parent()
+            .unwrap_or_else(|| Path::new("auto"));
+        println!("  als_device = {}", dir.display());
+    }
+    if let Some(max_b) = detected_max_brightness.filter(|&b| b > 0) {
+        println!("  brightness = {max_b}");
+    }
+
+    println!(
+        "\nTip: run 'sudo tp-auto-kbbl --test-events' and press keys or touch the touchpad to see live events."
+    );
+    Ok(())
+}
+
+fn run_event_test() -> Result<(), String> {
+    let all_devices = discover_input_devices()?;
+    let interactive: Vec<_> = all_devices
+        .into_iter()
+        .filter(|d| d.kind.is_interactive())
+        .collect();
+
+    if interactive.is_empty() {
+        return Err("No interactive input devices found in /proc/bus/input/devices".to_string());
+    }
+
+    let (tx, rx) = mpsc::channel::<(String, String, &'static str, &'static str, &'static str)>();
+    let mut opened = 0usize;
+    let mut denied = 0usize;
+
+    println!("Opening interactive input devices for live monitoring...");
+    for dev_info in interactive {
+        match Device::open(&dev_info.event_path) {
+            Ok(mut device) => {
+                opened += 1;
+                println!(
+                    "  Watching {} [{} / {}]: \"{}\"",
+                    dev_info.event_path,
+                    dev_info.kind.label(),
+                    dev_info.bus.label(),
+                    dev_info.name
+                );
+                let tx = tx.clone();
+                let path = dev_info.event_path;
+                let name = dev_info.name;
+                let kind_label = dev_info.kind.label();
+                let bus_label = dev_info.bus.label();
+
+                thread::spawn(move || {
+                    loop {
+                        match device.fetch_events() {
+                            Ok(events) => {
+                                let matched = events
+                                    .into_iter()
+                                    .find(|ev| is_wakeup_event(ev.event_type()));
+                                if let Some(ev) = matched {
+                                    let ev_name = match ev.event_type() {
+                                        EventType::KEY => "KEY",
+                                        EventType::RELATIVE => "RELATIVE",
+                                        EventType::ABSOLUTE => "ABSOLUTE",
+                                        _ => "OTHER",
+                                    };
+                                    if tx
+                                        .send((
+                                            path.clone(),
+                                            name.clone(),
+                                            kind_label,
+                                            bus_label,
+                                            ev_name,
+                                        ))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e)
+                                if e.kind() == io::ErrorKind::Interrupted
+                                    || e.kind() == io::ErrorKind::WouldBlock =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                denied += 1;
+            }
+            Err(e) => {
+                warn!("Skipping '{}': {e}", dev_info.event_path);
+            }
+        }
+    }
+    drop(tx);
+
+    if opened == 0 {
+        if denied > 0 {
+            return Err(
+                "Permission denied opening input devices. Re-run with sudo (e.g. 'sudo tp-auto-kbbl --test-events')."
+                    .to_string(),
+            );
+        }
+        return Err("Could not open any interactive input devices".to_string());
+    }
+
+    println!("\nPress keys or interact with your touchpad/TrackPoint (Ctrl+C to stop):\n");
+
+    let mut last_printed: HashMap<String, Instant> = HashMap::new();
+    let throttle = Duration::from_millis(300);
+
+    for (path, name, kind, bus, ev_type) in rx {
+        let now = Instant::now();
+        let should_print = last_printed
+            .get(&path)
+            .is_none_or(|prev| now.saturating_duration_since(*prev) >= throttle);
+        if should_print {
+            println!("  {path} \"{name}\" ({kind}, {bus}) -> {ev_type}");
+            last_printed.insert(path, now);
+        }
+    }
+
+    Ok(())
+}
+
 fn main() -> ExitCode {
     env_logger::init();
 
@@ -355,6 +633,20 @@ fn main() -> ExitCode {
             println!("{VERSION}");
             ExitCode::SUCCESS
         }
+        Ok(CliAction::Test) => match run_hardware_test() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(CliAction::TestEvents) => match run_event_test() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(CliAction::Run(config)) => match run(config) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

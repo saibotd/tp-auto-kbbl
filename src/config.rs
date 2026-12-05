@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/tp-auto-kbbl.conf";
-pub const DEFAULT_DEVICE: &str = "/dev/input/event3";
+pub const DEFAULT_DEVICE: &str = "auto";
 pub const DEFAULT_BRIGHTNESS: i32 = 2;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_DIM: bool = true;
@@ -65,6 +65,8 @@ pub struct PartialConfig {
 #[derive(Debug, PartialEq)]
 pub enum CliAction {
     Run(Config),
+    Test,
+    TestEvents,
     Help(String),
     Version,
 }
@@ -110,6 +112,16 @@ fn build_options() -> Options {
     let mut opts = Options::new();
     opts.optflag("h", "help", "prints this help message");
     opts.optflag("v", "version", "prints the version");
+    opts.optflag(
+        "",
+        "test",
+        "check hardware capabilities and list detected input/ALS devices",
+    );
+    opts.optflag(
+        "",
+        "test-events",
+        "listen to all detected input devices and print live activity",
+    );
     opts.optopt(
         "c",
         "config",
@@ -127,7 +139,7 @@ fn build_options() -> Options {
     opts.optmulti(
         "d",
         "device",
-        "input device file(s) to monitor (repeatable or comma-separated)",
+        "input device file(s) or 'auto' (repeatable or comma-separated)",
         "DEVICE",
     );
     opts.optopt(
@@ -391,6 +403,14 @@ where
         return Ok(CliAction::Version);
     }
 
+    if matches.opt_present("test") {
+        return Ok(CliAction::Test);
+    }
+
+    if matches.opt_present("test-events") {
+        return Ok(CliAction::TestEvents);
+    }
+
     if !matches.free.is_empty() {
         return Err(format!(
             "Unexpected positional argument(s): {}",
@@ -505,7 +525,7 @@ mod tests {
             action,
             CliAction::Run(Config {
                 mode: Mode::Input,
-                device_files: vec!["/dev/input/event3".to_string()],
+                device_files: vec!["auto".to_string()],
                 als_device: "auto".to_string(),
                 als_low: 20.0,
                 als_high: 80.0,
@@ -650,6 +670,20 @@ mod tests {
             parse_args_with_default_config("tp-auto-kbbl", ["--version"], &nonexistent_default())
                 .unwrap(),
             CliAction::Version
+        );
+        assert_eq!(
+            parse_args_with_default_config("tp-auto-kbbl", ["--test"], &nonexistent_default())
+                .unwrap(),
+            CliAction::Test
+        );
+        assert_eq!(
+            parse_args_with_default_config(
+                "tp-auto-kbbl",
+                ["--test-events"],
+                &nonexistent_default()
+            )
+            .unwrap(),
+            CliAction::TestEvents
         );
     }
 
@@ -860,7 +894,7 @@ mod tests {
             action,
             CliAction::Run(Config {
                 mode: Mode::Input,
-                device_files: vec!["/dev/input/event3".to_string()],
+                device_files: vec!["auto".to_string()],
                 als_device: "auto".to_string(),
                 als_low: 20.0,
                 als_high: 80.0,

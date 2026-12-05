@@ -39,6 +39,30 @@ impl IioLightSensor {
         &self.value_path
     }
 
+    pub fn discover_all() -> Vec<Self> {
+        Self::discover_all_in(Path::new(IIO_DEVICES_DIR))
+    }
+
+    pub fn discover_all_in(iio_root: &Path) -> Vec<Self> {
+        let Ok(entries) = fs::read_dir(iio_root) else {
+            return Vec::new();
+        };
+
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("iio:device"))
+            })
+            .collect();
+        dirs.sort();
+
+        dirs.into_iter()
+            .filter_map(|dir| Self::from_device_dir(&dir).ok())
+            .collect()
+    }
+
     fn auto_discover(iio_root: &Path) -> Result<Self, String> {
         let entries = fs::read_dir(iio_root).map_err(|e| {
             format!(
