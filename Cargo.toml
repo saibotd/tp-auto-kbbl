@@ -1,8 +1,8 @@
 [package]
 name = "tp-auto-kbbl"
-version = "0.1.5"
+version = "0.2.0"
 authors = ["Tobias Dühr <tobiasduehr@gmail.com>"]
-edition = "2018"
+edition = "2024"
 homepage = "https://github.com/saibotd/tp-auto-kbbl"
 license = "MIT"
 repository = "https://github.com/saibotd/tp-auto-kbbl.git"
@@ -15,8 +15,12 @@ keywords = ["tool", "thinkpad"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+env_logger = "0.11"
+evdev = "0.13"
 getopts = "0.2"
 log = "0.4"
-dbus = "0.8"
-evdev-rs = "0.4"
-nix = "0.18"
+zbus = "5"
+
+[profile.release]
+lto = "thin"
+strip = true
