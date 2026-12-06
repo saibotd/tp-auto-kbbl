@@ -44,6 +44,7 @@ pub struct Config {
     pub als_hysteresis: f64,
     pub brightness: i32,
     pub timeout: u64,
+	pub dim_timeout: Option<u64>,
     pub dim: bool,
     pub lazy: bool,
 }
@@ -58,6 +59,7 @@ pub struct PartialConfig {
     pub als_hysteresis: Option<f64>,
     pub brightness: Option<i32>,
     pub timeout: Option<u64>,
+	pub dim_timeout: Option<u64>,
     pub dim: Option<bool>,
     pub lazy: Option<bool>,
 }
@@ -79,6 +81,16 @@ impl Config {
             return Err(format!(
                 "Invalid ALS thresholds: als_high ({als_high}) must be greater than als_low ({als_low})"
             ));
+        }
+		
+		let timeout = cli.timeout.or(file.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS);
+        let dim_timeout = cli.dim_timeout.or(file.dim_timeout);
+        if let Some(dt) = dim_timeout {
+            if dt >= timeout {
+                return Err(format!(
+                    "Invalid dim timeout: dim_timeout ({dt}) must be less than timeout ({timeout})"
+                ));
+            }
         }
 
         Ok(Self {
@@ -102,6 +114,7 @@ impl Config {
                 .or(file.brightness)
                 .unwrap_or(DEFAULT_BRIGHTNESS),
             timeout: cli.timeout.or(file.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS),
+			dim_timeout,
             dim: cli.dim.or(file.dim).unwrap_or(DEFAULT_DIM),
             lazy: cli.lazy.or(file.lazy).unwrap_or(DEFAULT_LAZY),
         })
@@ -178,6 +191,12 @@ fn build_options() -> Options {
         "time before the bg light turns off",
         "TIMEOUT",
     );
+	opts.optopt(
+		"",
+		"dim-timeout",
+		"time before the bg light dims (default: timeout / 2)",
+		"TIMEOUT",
+	);
     opts
 }
 
@@ -281,6 +300,16 @@ fn parse_timeout(raw: &str) -> Result<u64, String> {
     Ok(value)
 }
 
+fn parse_positive_u64(raw: &str, name: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid {name} '{raw}': expected a positive integer"))?;
+    if value < 1 {
+        return Err(format!("invalid {name} '{value}': must be >= 1"));
+    }
+    Ok(value)
+}
+
 pub fn parse_config_str(contents: &str, source: &str) -> Result<PartialConfig, String> {
     let mut cfg = PartialConfig::default();
 
@@ -342,6 +371,12 @@ pub fn parse_config_str(contents: &str, source: &str) -> Result<PartialConfig, S
                 cfg.timeout =
                     Some(parse_timeout(value).map_err(|e| format!("{source}:{line_no}: {e}"))?);
             }
+			"dim_timeout" | "dim-timeout" => {
+				cfg.dim_timeout = Some(
+					parse_positive_u64(value, "dim_timeout")
+						.map_err(|e| format!("{source}:{line_no}: {e}"))?,
+				);
+			}
             "dim" => {
                 cfg.dim = Some(parse_bool(value).map_err(|e| format!("{source}:{line_no}: {e}"))?);
             }
@@ -473,6 +508,11 @@ where
         .opt_str("t")
         .map(|raw| parse_timeout(&raw))
         .transpose()?;
+		
+	let dim_timeout = matches
+		.opt_str("dim-timeout")
+		.map(|raw| parse_positive_u64(&raw, "dim-timeout"))
+		.transpose()?;
 
     let cli_cfg = PartialConfig {
         mode,
@@ -483,6 +523,7 @@ where
         als_hysteresis,
         brightness,
         timeout,
+		dim_timeout,
         dim: matches.opt_present("n").then_some(false),
         lazy: matches.opt_present("l").then_some(true),
     };

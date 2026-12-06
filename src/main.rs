@@ -35,6 +35,7 @@ struct BacklightController {
     als_high: f64,
     als_hysteresis: f64,
     timeout: Duration,
+	dim_timeout: Duration,
     dim: bool,
     lazy: bool,
     desired_brightness: i32,
@@ -49,13 +50,20 @@ struct BacklightController {
 
 impl BacklightController {
     fn new(config: &Config, now: Instant) -> Self {
+		let timeout = Duration::from_secs(config.timeout);
+        let dim_timeout = config
+            .dim_timeout
+            .map(Duration::from_secs)
+            .unwrap_or(timeout / 2);
+			
         Self {
             mode: config.mode,
             target_brightness: config.brightness,
             als_low: config.als_low,
             als_high: config.als_high,
             als_hysteresis: config.als_hysteresis,
-            timeout: Duration::from_secs(config.timeout),
+            timeout,
+			dim_timeout,
             dim: config.dim,
             lazy: config.lazy,
             desired_brightness: 0,
@@ -144,7 +152,7 @@ impl BacklightController {
                     self.ramp_started_at = None;
                 } else {
                     let elapsed = now.saturating_duration_since(self.last_event_ts);
-                    if self.dim && effective_target > 1 && elapsed >= self.timeout / 2 {
+                    if self.dim && effective_target > 1 && elapsed >= self.dim_timeout {
                         self.desired_brightness = 1;
                         self.ramp_started_at = None;
                     } else if let Some(ramp_start) = self.ramp_started_at {
