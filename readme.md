@@ -97,7 +97,7 @@ By default, `tp-auto-kbbl` loads `/etc/tp-auto-kbbl.conf` if present (or another
 | `als_hysteresis` | `--als-hysteresis` | `5` | Hysteresis margin around ALS thresholds to prevent flickering |
 | `brightness` | `-b, --brightness` | `2` | Target backlight brightness (`>= 1`, clamped to hardware max) |
 | `timeout` | `-t, --timeout` | `15` | Seconds of inactivity before turning off (`input` and `both` modes) |
-| `dim_timeout` | `--dim-timeout` | `5` | Seconds of inactivity before dimming (half timeout duration by default) |
+| `dim_timeout` | `--dim-timeout` | `timeout / 2` | Seconds of inactivity before dimming (must be `< timeout`) |
 | `dim` | `-n, --no-dim` | `true` | Dim backlight to `1` before turning off |
 | `lazy` | `-l, --lazy` | `false` | Skip periodic hardware brightness drift checks (e.g. after standby) |
 
@@ -160,8 +160,8 @@ Options:
                         target keyboard brightness (1-2)
     -t, --timeout TIMEOUT
                         time before the bg light turns off
-    --dim-timeout TIMEOUT
-                        time before dimming the bg light
+        --dim-timeout TIMEOUT
+                        time before the bg light dims (default: timeout / 2)
 ```
 
 ---

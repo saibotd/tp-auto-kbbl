@@ -35,7 +35,7 @@ struct BacklightController {
     als_high: f64,
     als_hysteresis: f64,
     timeout: Duration,
-	dim_timeout: Duration,
+    dim_timeout: Duration,
     dim: bool,
     lazy: bool,
     desired_brightness: i32,
@@ -50,12 +50,12 @@ struct BacklightController {
 
 impl BacklightController {
     fn new(config: &Config, now: Instant) -> Self {
-		let timeout = Duration::from_secs(config.timeout);
+        let timeout = Duration::from_secs(config.timeout);
         let dim_timeout = config
             .dim_timeout
             .map(Duration::from_secs)
             .unwrap_or(timeout / 2);
-			
+
         Self {
             mode: config.mode,
             target_brightness: config.brightness,
@@ -63,7 +63,7 @@ impl BacklightController {
             als_high: config.als_high,
             als_hysteresis: config.als_hysteresis,
             timeout,
-			dim_timeout,
+            dim_timeout,
             dim: config.dim,
             lazy: config.lazy,
             desired_brightness: 0,
@@ -759,6 +759,7 @@ mod tests {
             als_hysteresis: DEFAULT_ALS_HYSTERESIS,
             brightness,
             timeout,
+            dim_timeout: None,
             dim,
             lazy,
         }
@@ -927,9 +928,62 @@ mod tests {
     }
 
     #[test]
+    fn dims_at_custom_dim_timeout_and_turns_off_at_timeout() {
+        let start = Instant::now();
+        let mut cfg = test_config(Mode::Input, 2, 20, true, true);
+        cfg.dim_timeout = Some(4);
+        let bl = MockBacklight::new(2, 0);
+        let mut ctrl = BacklightController::new(&cfg, start);
+
+        ctrl.tick(
+            start + Duration::from_millis(100),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        let t_press = start + Duration::from_millis(200);
+        ctrl.tick(t_press, true, &bl, None::<&MockAls>);
+        ctrl.tick(t_press + RAMP_UP_DELAY, false, &bl, None::<&MockAls>);
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(3),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(4),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 1]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(19),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 1]);
+
+        ctrl.tick(
+            t_press + Duration::from_secs(20),
+            false,
+            &bl,
+            None::<&MockAls>,
+        );
+        assert_eq!(bl.history(), vec![0, 1, 2, 1, 0]);
+    }
+
+    #[test]
     fn no_dim_turns_directly_off_at_timeout() {
         let start = Instant::now();
-        let cfg = test_config(Mode::Input, 2, 10, false, true);
+        let mut cfg = test_config(Mode::Input, 2, 10, false, true);
+        cfg.dim_timeout = Some(3);
         let bl = MockBacklight::new(2, 0);
         let mut ctrl = BacklightController::new(&cfg, start);
 
