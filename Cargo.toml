@@ -1,6 +1,6 @@
 [package]
 name = "tp-auto-kbbl"
-version = "0.2.1"
+version = "0.2.2"
 authors = ["Tobias Dühr <tobiasduehr@gmail.com>"]
 edition = "2024"
 homepage = "https://github.com/saibotd/tp-auto-kbbl"
