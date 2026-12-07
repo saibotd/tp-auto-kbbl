@@ -6,7 +6,7 @@ mod upower_kbd_backlight;
 use als::{AmbientLightSensor, IioLightSensor, map_illuminance_to_brightness};
 use config::{CliAction, Config, Mode, parse_args_from};
 use devices::{
-    BusKind, DeviceKind, discover_input_devices, resolve_device_specs, select_default_keyboard,
+    BusKind, DeviceKind, discover_input_devices, resolve_device_spec, select_default_keyboard,
 };
 use evdev::{Device, EventType};
 use log::{debug, error, warn};
@@ -27,6 +27,9 @@ const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const RAMP_UP_DELAY: Duration = Duration::from_millis(250);
 const HW_SYNC_TICKS: u8 = 10;
 const ALS_POLL_TICKS: u8 = 10;
+const DEVICE_POLL_TICKS: u8 = 10;
+const ENXIO: i32 = 6;
+const ENODEV: i32 = 19;
 
 struct BacklightController {
     mode: Mode,
@@ -218,7 +221,95 @@ fn is_wakeup_event(event_type: EventType) -> bool {
     )
 }
 
-fn spawn_input_handle(device_path: String, mut device: Device, tx: mpsc::Sender<()>) {
+fn is_device_missing_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || matches!(err.raw_os_error(), Some(ENXIO | ENODEV))
+}
+
+enum InputMessage {
+    Activity,
+    Disconnected(usize),
+}
+
+enum OpenOutcome {
+    Opened { canonical_path: String },
+    AlreadyMonitored,
+}
+
+enum OpenDeviceError {
+    NotConnected,
+    Other(String),
+}
+
+trait InputBackend {
+    fn open_and_spawn(
+        &self,
+        spec: &str,
+        slot: usize,
+        active_paths: &[&str],
+        tx: &mpsc::Sender<InputMessage>,
+    ) -> Result<OpenOutcome, OpenDeviceError>;
+}
+
+struct EvdevBackend;
+
+impl InputBackend for EvdevBackend {
+    fn open_and_spawn(
+        &self,
+        spec: &str,
+        slot: usize,
+        active_paths: &[&str],
+        tx: &mpsc::Sender<InputMessage>,
+    ) -> Result<OpenOutcome, OpenDeviceError> {
+        let Some(device_path) = resolve_device_spec(spec).map_err(OpenDeviceError::Other)? else {
+            return Err(OpenDeviceError::NotConnected);
+        };
+
+        let canonical_path = match fs::canonicalize(&device_path) {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(e) if is_device_missing_error(&e) => return Err(OpenDeviceError::NotConnected),
+            Err(_) => device_path.clone(),
+        };
+
+        if active_paths.iter().any(|&p| p == canonical_path) {
+            return Ok(OpenOutcome::AlreadyMonitored);
+        }
+
+        let device = match Device::open(&device_path) {
+            Ok(device) => device,
+            Err(e) if is_device_missing_error(&e) => return Err(OpenDeviceError::NotConnected),
+            Err(e) => {
+                return Err(OpenDeviceError::Other(format!(
+                    "Failed to open input device '{device_path}': {e}"
+                )));
+            }
+        };
+
+        print_device_info(&device_path, &device);
+        spawn_input_handle(slot, device_path, device, tx.clone());
+        Ok(OpenOutcome::Opened { canonical_path })
+    }
+}
+
+fn print_device_info(device_path: &str, device: &Device) {
+    let id = device.input_id();
+    println!("Monitoring input device: {device_path}");
+    println!(
+        "  Input device ID: bus 0x{:x} vendor 0x{:x} product 0x{:x} version 0x{:x}",
+        id.bus_type().0,
+        id.vendor(),
+        id.product(),
+        id.version()
+    );
+    println!("  Input device name: \"{}\"", device.name().unwrap_or(""));
+    println!("  Phys location: {}", device.physical_path().unwrap_or(""));
+}
+
+fn spawn_input_handle(
+    slot: usize,
+    device_path: String,
+    mut device: Device,
+    tx: mpsc::Sender<InputMessage>,
+) {
     thread::spawn(move || {
         loop {
             match device.fetch_events() {
@@ -226,7 +317,7 @@ fn spawn_input_handle(device_path: String, mut device: Device, tx: mpsc::Sender<
                     let has_activity = events
                         .into_iter()
                         .any(|ev| is_wakeup_event(ev.event_type()));
-                    if has_activity && tx.send(()).is_err() {
+                    if has_activity && tx.send(InputMessage::Activity).is_err() {
                         break;
                     }
                 }
@@ -237,12 +328,142 @@ fn spawn_input_handle(device_path: String, mut device: Device, tx: mpsc::Sender<
                         debug!("Transient device event error on '{device_path}': {e}");
                         continue;
                     }
-                    error!("Input device '{device_path}' error: {e}");
+                    if is_device_missing_error(&e) {
+                        debug!("Input device '{device_path}' disconnected: {e}");
+                    } else {
+                        warn!("Input device '{device_path}' error: {e}");
+                    }
+                    let _ = tx.send(InputMessage::Disconnected(slot));
                     break;
                 }
             }
         }
     });
+}
+
+struct WatchedDevice {
+    spec: String,
+    active_canonical: Option<String>,
+    notified_missing: bool,
+}
+
+struct InputMonitor {
+    slots: Vec<WatchedDevice>,
+    tx: mpsc::Sender<InputMessage>,
+    rx: mpsc::Receiver<InputMessage>,
+    poll_ticks: u8,
+}
+
+impl InputMonitor {
+    fn new<B: InputBackend>(specs: &[String], backend: &B) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let slots = specs
+            .iter()
+            .map(|spec| WatchedDevice {
+                spec: spec.clone(),
+                active_canonical: None,
+                notified_missing: false,
+            })
+            .collect();
+
+        let mut monitor = Self {
+            slots,
+            tx,
+            rx,
+            poll_ticks: 0,
+        };
+        monitor.attach_disconnected(backend, true)?;
+        Ok(monitor)
+    }
+
+    fn poll_events<B: InputBackend>(&mut self, backend: &B) -> bool {
+        let mut input_event = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(InputMessage::Activity) => input_event = true,
+                Ok(InputMessage::Disconnected(slot_idx)) => {
+                    if let Some(slot) = self.slots.get_mut(slot_idx)
+                        && slot.active_canonical.take().is_some()
+                    {
+                        println!(
+                            "Input device '{}' disconnected; waiting for reconnection",
+                            slot.spec
+                        );
+                        slot.notified_missing = true;
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+
+        // Only poll for hotplugged devices when at least one configured spec is disconnected
+        if self.slots.iter().any(|s| s.active_canonical.is_none()) {
+            if self.poll_ticks >= DEVICE_POLL_TICKS {
+                let _ = self.attach_disconnected(backend, false);
+                self.poll_ticks = 0;
+            } else {
+                self.poll_ticks += 1;
+            }
+        } else {
+            self.poll_ticks = 0;
+        }
+
+        input_event
+    }
+
+    fn attach_disconnected<B: InputBackend>(
+        &mut self,
+        backend: &B,
+        initial: bool,
+    ) -> Result<(), String> {
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].active_canonical.is_some() {
+                continue;
+            }
+
+            let spec = self.slots[idx].spec.clone();
+            let result = {
+                let active_paths: Vec<&str> = self
+                    .slots
+                    .iter()
+                    .filter_map(|s| s.active_canonical.as_deref())
+                    .collect();
+                backend.open_and_spawn(&spec, idx, &active_paths, &self.tx)
+            };
+
+            match result {
+                Ok(OpenOutcome::Opened { canonical_path }) => {
+                    self.slots[idx].active_canonical = Some(canonical_path);
+                    self.slots[idx].notified_missing = false;
+                }
+                Ok(OpenOutcome::AlreadyMonitored) => {
+                    debug!(
+                        "Input device '{spec}' resolves to an already monitored device; skipping duplicate"
+                    );
+                }
+                Err(OpenDeviceError::NotConnected) => {
+                    if !self.slots[idx].notified_missing {
+                        println!("Input device '{spec}' is not connected; waiting for device");
+                        self.slots[idx].notified_missing = true;
+                    }
+                }
+                Err(OpenDeviceError::Other(err)) => {
+                    if initial {
+                        return Err(err);
+                    }
+                    // On hotplug, transient errors (e.g. udev permission race) should not stop the daemon
+                    if !self.slots[idx].notified_missing {
+                        warn!("{err}; will retry");
+                        self.slots[idx].notified_missing = true;
+                    } else {
+                        debug!("{err}; will retry");
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 fn clamp_target_brightness<B: Backlight>(requested: i32, backlight: &B) -> i32 {
@@ -267,32 +488,6 @@ fn clamp_target_brightness<B: Backlight>(requested: i32, backlight: &B) -> i32 {
 fn run(mut config: Config) -> Result<(), String> {
     debug!("Config: {config:?}");
 
-    let mut devices = Vec::new();
-    if config.mode.uses_input() {
-        // Wait briefly so the key-up event from launching in a terminal is ignored
-        thread::sleep(Duration::from_millis(100));
-
-        let resolved_paths = resolve_device_specs(&config.device_files)?;
-        for device_path in &resolved_paths {
-            let device = Device::open(device_path)
-                .map_err(|e| format!("Failed to open input device '{device_path}': {e}"))?;
-
-            let id = device.input_id();
-            println!("Monitoring input device: {device_path}");
-            println!(
-                "  Input device ID: bus 0x{:x} vendor 0x{:x} product 0x{:x} version 0x{:x}",
-                id.bus_type().0,
-                id.vendor(),
-                id.product(),
-                id.version()
-            );
-            println!("  Input device name: \"{}\"", device.name().unwrap_or(""));
-            println!("  Phys location: {}", device.physical_path().unwrap_or(""));
-
-            devices.push((device_path.clone(), device));
-        }
-    }
-
     let als_sensor = if config.mode.uses_als() {
         let sensor = IioLightSensor::open(&config.als_device)?;
         let initial_lux = sensor.read_illuminance()?;
@@ -313,13 +508,11 @@ fn run(mut config: Config) -> Result<(), String> {
 
     config.brightness = clamp_target_brightness(config.brightness, &proxy);
 
-    let rx = if !devices.is_empty() {
-        let (tx, rx) = mpsc::channel();
-        for (device_path, device) in devices {
-            spawn_input_handle(device_path, device, tx.clone());
-        }
-        drop(tx);
-        Some(rx)
+    let backend = EvdevBackend;
+    let mut input_monitor = if config.mode.uses_input() {
+        // Wait briefly so the key-up event from launching in a terminal is ignored
+        thread::sleep(Duration::from_millis(100));
+        Some(InputMonitor::new(&config.device_files, &backend)?)
     } else {
         None
     };
@@ -329,30 +522,11 @@ fn run(mut config: Config) -> Result<(), String> {
     loop {
         thread::sleep(TICK_INTERVAL);
 
-        let mut input_event = false;
-        let mut disconnected = false;
-        if let Some(ref rx) = rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(()) => input_event = true,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if disconnected && !input_event {
-            return Err("All input device readers stopped unexpectedly".to_string());
-        }
+        let input_event = input_monitor
+            .as_mut()
+            .is_some_and(|monitor| monitor.poll_events(&backend));
 
         controller.tick(Instant::now(), input_event, &proxy, als_sensor.as_ref());
-
-        if disconnected {
-            return Err("All input device readers stopped unexpectedly".to_string());
-        }
     }
 }
 
@@ -749,6 +923,69 @@ mod tests {
         }
     }
 
+    struct MockInputBackend {
+        devices: RefCell<HashMap<String, Result<String, &'static str>>>,
+        open_calls: Cell<usize>,
+        senders: RefCell<HashMap<usize, mpsc::Sender<InputMessage>>>,
+    }
+
+    impl MockInputBackend {
+        fn new() -> Self {
+            Self {
+                devices: RefCell::new(HashMap::new()),
+                open_calls: Cell::new(0),
+                senders: RefCell::new(HashMap::new()),
+            }
+        }
+
+        fn attach(&self, spec: &str, canonical: &str) {
+            self.devices
+                .borrow_mut()
+                .insert(spec.to_string(), Ok(canonical.to_string()));
+        }
+
+        fn detach(&self, spec: &str) {
+            self.devices.borrow_mut().remove(spec);
+        }
+
+        fn fail_with(&self, spec: &str, err: &'static str) {
+            self.devices.borrow_mut().insert(spec.to_string(), Err(err));
+        }
+
+        fn send(&self, slot: usize, msg: InputMessage) {
+            self.senders
+                .borrow()
+                .get(&slot)
+                .expect("slot not opened")
+                .send(msg)
+                .unwrap();
+        }
+    }
+
+    impl InputBackend for MockInputBackend {
+        fn open_and_spawn(
+            &self,
+            spec: &str,
+            slot: usize,
+            active_paths: &[&str],
+            tx: &mpsc::Sender<InputMessage>,
+        ) -> Result<OpenOutcome, OpenDeviceError> {
+            self.open_calls.set(self.open_calls.get() + 1);
+            let entry = self.devices.borrow().get(spec).cloned();
+            match entry {
+                None => Err(OpenDeviceError::NotConnected),
+                Some(Err(err)) => Err(OpenDeviceError::Other(err.to_string())),
+                Some(Ok(canonical_path)) => {
+                    if active_paths.iter().any(|&p| p == canonical_path) {
+                        return Ok(OpenOutcome::AlreadyMonitored);
+                    }
+                    self.senders.borrow_mut().insert(slot, tx.clone());
+                    Ok(OpenOutcome::Opened { canonical_path })
+                }
+            }
+        }
+    }
+
     fn test_config(mode: Mode, brightness: i32, timeout: u64, dim: bool, lazy: bool) -> Config {
         Config {
             mode,
@@ -775,6 +1012,115 @@ mod tests {
         assert!(!is_wakeup_event(EventType::LED));
         assert!(!is_wakeup_event(EventType::MISC));
         assert!(!is_wakeup_event(EventType::SWITCH));
+    }
+
+    #[test]
+    fn identifies_missing_device_errors() {
+        assert!(is_device_missing_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(is_device_missing_error(&io::Error::from_raw_os_error(
+            ENODEV
+        )));
+        assert!(is_device_missing_error(&io::Error::from_raw_os_error(
+            ENXIO
+        )));
+        assert!(!is_device_missing_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn missing_device_at_startup_does_not_fail_and_hotplugs_later() {
+        let backend = MockInputBackend::new();
+        backend.attach("/dev/input/event0", "/dev/input/event0");
+
+        let specs = vec![
+            "/dev/input/event0".to_string(),
+            "/dev/input/by-id/usb-kbd".to_string(),
+        ];
+        let mut monitor = InputMonitor::new(&specs, &backend).unwrap();
+
+        // Connected device works immediately
+        backend.send(0, InputMessage::Activity);
+        assert!(monitor.poll_events(&backend));
+
+        // Hotplug the second device
+        backend.attach("/dev/input/by-id/usb-kbd", "/dev/input/event19");
+        for _ in 0..=DEVICE_POLL_TICKS {
+            assert!(!monitor.poll_events(&backend));
+        }
+
+        backend.send(1, InputMessage::Activity);
+        assert!(monitor.poll_events(&backend));
+
+        // Once all devices are connected, no further open attempts occur
+        let calls_after_attach = backend.open_calls.get();
+        for _ in 0..=(DEVICE_POLL_TICKS * 2) {
+            assert!(!monitor.poll_events(&backend));
+        }
+        assert_eq!(backend.open_calls.get(), calls_after_attach);
+    }
+
+    #[test]
+    fn disconnected_device_reconnects_on_hotplug() {
+        let backend = MockInputBackend::new();
+        backend.attach("/dev/input/by-id/usb-mouse", "/dev/input/event17");
+
+        let specs = vec!["/dev/input/by-id/usb-mouse".to_string()];
+        let mut monitor = InputMonitor::new(&specs, &backend).unwrap();
+
+        // Unplug the only configured device
+        backend.detach("/dev/input/by-id/usb-mouse");
+        backend.send(0, InputMessage::Disconnected(0));
+        assert!(!monitor.poll_events(&backend));
+
+        // Replug under a new event node
+        backend.attach("/dev/input/by-id/usb-mouse", "/dev/input/event21");
+        for _ in 0..=DEVICE_POLL_TICKS {
+            assert!(!monitor.poll_events(&backend));
+        }
+
+        backend.send(0, InputMessage::Activity);
+        assert!(monitor.poll_events(&backend));
+    }
+
+    #[test]
+    fn startup_fails_on_non_missing_error_but_runtime_retries() {
+        let backend = MockInputBackend::new();
+        backend.fail_with("/dev/input/event0", "permission denied");
+
+        let specs = vec!["/dev/input/event0".to_string()];
+        assert!(InputMonitor::new(&specs, &backend).is_err());
+
+        // Transient permission error during runtime hotplug retries instead of failing
+        let hotplug_backend = MockInputBackend::new();
+        let mut monitor = InputMonitor::new(&specs, &hotplug_backend).unwrap();
+
+        hotplug_backend.fail_with("/dev/input/event0", "transient udev permission error");
+        for _ in 0..=DEVICE_POLL_TICKS {
+            assert!(!monitor.poll_events(&hotplug_backend));
+        }
+
+        hotplug_backend.attach("/dev/input/event0", "/dev/input/event0");
+        for _ in 0..=DEVICE_POLL_TICKS {
+            assert!(!monitor.poll_events(&hotplug_backend));
+        }
+
+        hotplug_backend.send(0, InputMessage::Activity);
+        assert!(monitor.poll_events(&hotplug_backend));
+    }
+
+    #[test]
+    fn duplicate_canonical_device_is_not_opened_twice() {
+        let backend = MockInputBackend::new();
+        backend.attach("auto", "/dev/input/event0");
+        backend.attach("/dev/input/by-path/kbd", "/dev/input/event0");
+
+        let specs = vec!["auto".to_string(), "/dev/input/by-path/kbd".to_string()];
+        let _monitor = InputMonitor::new(&specs, &backend).unwrap();
+
+        assert_eq!(backend.senders.borrow().len(), 1);
     }
 
     #[test]
