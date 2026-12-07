@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "tp-auto-kbbl"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "env_logger",
  "evdev",
