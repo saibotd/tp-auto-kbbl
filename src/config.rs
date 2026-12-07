@@ -44,6 +44,7 @@ pub struct Config {
     pub als_hysteresis: f64,
     pub brightness: i32,
     pub timeout: u64,
+    pub dim_timeout: Option<u64>,
     pub dim: bool,
     pub lazy: bool,
 }
@@ -58,6 +59,7 @@ pub struct PartialConfig {
     pub als_hysteresis: Option<f64>,
     pub brightness: Option<i32>,
     pub timeout: Option<u64>,
+    pub dim_timeout: Option<u64>,
     pub dim: Option<bool>,
     pub lazy: Option<bool>,
 }
@@ -78,6 +80,15 @@ impl Config {
         if als_high <= als_low {
             return Err(format!(
                 "Invalid ALS thresholds: als_high ({als_high}) must be greater than als_low ({als_low})"
+            ));
+        }
+        let timeout = cli.timeout.or(file.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS);
+        let dim_timeout = cli.dim_timeout.or(file.dim_timeout);
+        if let Some(dt) = dim_timeout
+            && dt >= timeout
+        {
+            return Err(format!(
+                "Invalid dim timeout: dim_timeout ({dt}) must be less than timeout ({timeout})"
             ));
         }
 
@@ -101,7 +112,8 @@ impl Config {
                 .brightness
                 .or(file.brightness)
                 .unwrap_or(DEFAULT_BRIGHTNESS),
-            timeout: cli.timeout.or(file.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS),
+            timeout,
+            dim_timeout,
             dim: cli.dim.or(file.dim).unwrap_or(DEFAULT_DIM),
             lazy: cli.lazy.or(file.lazy).unwrap_or(DEFAULT_LAZY),
         })
@@ -176,6 +188,12 @@ fn build_options() -> Options {
         "t",
         "timeout",
         "time before the bg light turns off",
+        "TIMEOUT",
+    );
+    opts.optopt(
+        "",
+        "dim-timeout",
+        "time before the bg light dims (default: timeout / 2)",
         "TIMEOUT",
     );
     opts
@@ -271,12 +289,12 @@ fn parse_brightness(raw: &str) -> Result<i32, String> {
     Ok(value)
 }
 
-fn parse_timeout(raw: &str) -> Result<u64, String> {
+fn parse_positive_u64(raw: &str, name: &str) -> Result<u64, String> {
     let value: u64 = raw
         .parse()
-        .map_err(|_| format!("invalid timeout '{raw}': expected a positive integer"))?;
+        .map_err(|_| format!("invalid {name} '{raw}': expected a positive integer"))?;
     if value < 1 {
-        return Err(format!("invalid timeout '{value}': must be >= 1"));
+        return Err(format!("invalid {name} '{value}': must be >= 1"));
     }
     Ok(value)
 }
@@ -339,8 +357,16 @@ pub fn parse_config_str(contents: &str, source: &str) -> Result<PartialConfig, S
                     Some(parse_brightness(value).map_err(|e| format!("{source}:{line_no}: {e}"))?);
             }
             "timeout" => {
-                cfg.timeout =
-                    Some(parse_timeout(value).map_err(|e| format!("{source}:{line_no}: {e}"))?);
+                cfg.timeout = Some(
+                    parse_positive_u64(value, "timeout")
+                        .map_err(|e| format!("{source}:{line_no}: {e}"))?,
+                );
+            }
+            "dim_timeout" => {
+                cfg.dim_timeout = Some(
+                    parse_positive_u64(value, "dim_timeout")
+                        .map_err(|e| format!("{source}:{line_no}: {e}"))?,
+                );
             }
             "dim" => {
                 cfg.dim = Some(parse_bool(value).map_err(|e| format!("{source}:{line_no}: {e}"))?);
@@ -471,7 +497,12 @@ where
 
     let timeout = matches
         .opt_str("t")
-        .map(|raw| parse_timeout(&raw))
+        .map(|raw| parse_positive_u64(&raw, "timeout"))
+        .transpose()?;
+
+    let dim_timeout = matches
+        .opt_str("dim-timeout")
+        .map(|raw| parse_positive_u64(&raw, "dim-timeout"))
         .transpose()?;
 
     let cli_cfg = PartialConfig {
@@ -483,6 +514,7 @@ where
         als_hysteresis,
         brightness,
         timeout,
+        dim_timeout,
         dim: matches.opt_present("n").then_some(false),
         lazy: matches.opt_present("l").then_some(true),
     };
@@ -532,6 +564,7 @@ mod tests {
                 als_hysteresis: 5.0,
                 brightness: 2,
                 timeout: 15,
+                dim_timeout: None,
                 dim: true,
                 lazy: false,
             })
@@ -570,6 +603,7 @@ mod tests {
                 als_hysteresis: 5.0,
                 brightness: 1,
                 timeout: 30,
+                dim_timeout: None,
                 dim: false,
                 lazy: true,
             })
@@ -596,6 +630,8 @@ mod tests {
                 "3",
                 "--timeout",
                 "60",
+                "--dim-timeout",
+                "20",
             ],
             &nonexistent_default(),
         )
@@ -611,6 +647,7 @@ mod tests {
                 als_hysteresis: 3.5,
                 brightness: 3,
                 timeout: 60,
+                dim_timeout: Some(20),
                 dim: false,
                 lazy: true,
             })
@@ -647,6 +684,7 @@ mod tests {
                 als_hysteresis: 5.0,
                 brightness: 2,
                 timeout: 15,
+                dim_timeout: None,
                 dim: true,
                 lazy: false,
             })
@@ -663,6 +701,7 @@ mod tests {
                 assert!(usage.contains("--config"));
                 assert!(usage.contains("--mode"));
                 assert!(usage.contains("--als-device"));
+                assert!(usage.contains("--dim-timeout"));
             }
             other => panic!("expected Help, got {other:?}"),
         }
@@ -710,6 +749,35 @@ mod tests {
         assert!(parse_args_with_default_config("tp-auto-kbbl", ["-b", "abc"], &def).is_err());
         assert!(parse_args_with_default_config("tp-auto-kbbl", ["-t", "0"], &def).is_err());
         assert!(parse_args_with_default_config("tp-auto-kbbl", ["-t", "nope"], &def).is_err());
+        assert!(
+            parse_args_with_default_config("tp-auto-kbbl", ["--dim-timeout", "0"], &def).is_err()
+        );
+        assert!(
+            parse_args_with_default_config("tp-auto-kbbl", ["--dim-timeout", "nope"], &def)
+                .is_err()
+        );
+        assert!(
+            parse_args_with_default_config("tp-auto-kbbl", ["--dim-timeout", "15"], &def).is_err()
+        );
+        assert!(
+            parse_args_with_default_config("tp-auto-kbbl", ["--dim-timeout", "20"], &def).is_err()
+        );
+        assert!(
+            parse_args_with_default_config(
+                "tp-auto-kbbl",
+                ["-t", "10", "--dim-timeout", "10"],
+                &def
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_default_config(
+                "tp-auto-kbbl",
+                ["-t", "10", "--dim-timeout", "12"],
+                &def
+            )
+            .is_err()
+        );
         assert!(parse_args_with_default_config("tp-auto-kbbl", ["-d", ""], &def).is_err());
         assert!(
             parse_args_with_default_config("tp-auto-kbbl", ["-d", "/dev/input/event3,"], &def)
@@ -732,6 +800,7 @@ mod tests {
             als_hysteresis = 2.5
             brightness = 1 ; dim max
             timeout = 45
+            dim_timeout = 15
             dim = no
             lazy = Yes
         "#;
@@ -748,6 +817,7 @@ mod tests {
                 als_hysteresis: Some(2.5),
                 brightness: Some(1),
                 timeout: Some(45),
+                dim_timeout: Some(15),
                 dim: Some(false),
                 lazy: Some(true),
             }
@@ -803,6 +873,12 @@ mod tests {
         let err = parse_config_str("timeout = 0", "test.conf").unwrap_err();
         assert!(err.contains("test.conf:1"), "unexpected error: {err}");
 
+        let err = parse_config_str("dim_timeout = 0", "test.conf").unwrap_err();
+        assert!(err.contains("test.conf:1"), "unexpected error: {err}");
+
+        let err = parse_config_str("dim_timeout = nope", "test.conf").unwrap_err();
+        assert!(err.contains("test.conf:1"), "unexpected error: {err}");
+
         let err = parse_config_str("dim = maybe", "test.conf").unwrap_err();
         assert!(err.contains("test.conf:1"), "unexpected error: {err}");
 
@@ -820,7 +896,7 @@ mod tests {
     fn default_config_file_is_loaded_and_cli_overrides_it() {
         let path = write_temp_config(
             "precedence",
-            "mode = both\ndevices = /dev/input/event9, /dev/input/event10\nals_device = /sys/bus/iio/devices/iio:device2\nals_low = 15\nals_high = 90\nbrightness = 1\ntimeout = 40\ndim = false\nlazy = true\n",
+            "mode = both\ndevices = /dev/input/event9, /dev/input/event10\nals_device = /sys/bus/iio/devices/iio:device2\nals_low = 15\nals_high = 90\nbrightness = 1\ntimeout = 40\ndim_timeout = 10\ndim = false\nlazy = true\n",
         );
 
         let from_file =
@@ -840,6 +916,7 @@ mod tests {
                 als_hysteresis: 5.0,
                 brightness: 1,
                 timeout: 40,
+                dim_timeout: Some(10),
                 dim: false,
                 lazy: true,
             })
@@ -856,6 +933,8 @@ mod tests {
                 "2",
                 "--timeout",
                 "20",
+                "--dim-timeout",
+                "5",
             ],
             &path,
         )
@@ -871,9 +950,15 @@ mod tests {
                 als_hysteresis: 5.0,
                 brightness: 2,
                 timeout: 20,
+                dim_timeout: Some(5),
                 dim: false,
                 lazy: true,
             })
+        );
+
+        // File dim_timeout (10) >= CLI timeout (10) must be rejected
+        assert!(
+            parse_args_with_default_config("tp-auto-kbbl", ["--timeout", "10"], &path).is_err()
         );
 
         let _ = fs::remove_file(&path);
@@ -901,6 +986,7 @@ mod tests {
                 als_hysteresis: 5.0,
                 brightness: 2,
                 timeout: 25,
+                dim_timeout: None,
                 dim: true,
                 lazy: false,
             })
@@ -932,6 +1018,7 @@ mod tests {
                 als_hysteresis: DEFAULT_ALS_HYSTERESIS,
                 brightness: DEFAULT_BRIGHTNESS,
                 timeout: DEFAULT_TIMEOUT_SECS,
+                dim_timeout: None,
                 dim: DEFAULT_DIM,
                 lazy: DEFAULT_LAZY,
             }
