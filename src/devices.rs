@@ -327,34 +327,13 @@ pub fn select_default_keyboard(devices: &[InputDeviceInfo]) -> Option<&InputDevi
         .or_else(|| keyboards.first().copied())
 }
 
-pub fn resolve_device_specs(specs: &[String]) -> Result<Vec<String>, String> {
-    let mut resolved = Vec::new();
-    let mut discovered: Option<Vec<InputDeviceInfo>> = None;
-
-    for spec in specs {
-        let path = if spec.eq_ignore_ascii_case("auto") {
-            let devs = match discovered {
-                Some(ref devs) => devs,
-                None => {
-                    discovered = Some(discover_input_devices()?);
-                    discovered.as_ref().unwrap()
-                }
-            };
-            let kbd = select_default_keyboard(devs).ok_or_else(|| {
-                "Could not auto-detect a keyboard input device; run 'tp-auto-kbbl --test' to list devices and set -d DEVICE"
-                    .to_string()
-            })?;
-            kbd.event_path.clone()
-        } else {
-            spec.clone()
-        };
-
-        if !resolved.iter().any(|existing| existing == &path) {
-            resolved.push(path);
-        }
+pub fn resolve_device_spec(spec: &str) -> Result<Option<String>, String> {
+    if spec.eq_ignore_ascii_case("auto") {
+        let devs = discover_input_devices()?;
+        Ok(select_default_keyboard(&devs).map(|kbd| kbd.event_path.clone()))
+    } else {
+        Ok(Some(spec.to_string()))
     }
-
-    Ok(resolved)
 }
 
 #[cfg(test)]
